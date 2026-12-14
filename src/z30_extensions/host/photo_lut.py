@@ -186,69 +186,51 @@ def resample_to_65_u16(size, rows):
     return np.floor(np.clip(t, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
 
 
-def generate_yf4_payload(grid65_u16):
-    """Generate the 64 MiB Y-fastest uint32 payload matching Z6 independent_point() bit-for-bit."""
+def _yf4_planes(grid65_u16):
+    """Yield one (Cb, Y) plane per Cr. Match the staged integer rounding of Z6."""
     import numpy as np
     if grid65_u16.shape != (65, 65, 65, 3) or grid65_u16.dtype != np.uint16:
         raise ValueError('Expected (65, 65, 65, 3) uint16 grid')
 
-    # Precompute 256-entry 1D indices and weights matching Z6 reference.c:
-    #   x = c // 4, fx = x + 64 * (c % 4)
-    c_vals = np.arange(256, dtype=np.int32)
-    idx_lut = c_vals // 4
-    frac_lut = idx_lut + 64 * (c_vals % 4)
-    # Clamp upper index to 64 when c == 255 (idx=63, fx=255 -> weight 1 on idx+1=64).
-    y_vec = np.arange(256, dtype=np.int32)[None, :]  # (1, 256)
+    # Convert once. The largest weighted sum is 65535*255+127, within int32.
+    channels = np.ascontiguousarray(grid65_u16.reshape(-1, 3).T, dtype=np.int32)
+    y = np.arange(256, dtype=np.int32)[None, :]
+    cb = y.T - 128
 
+    def axis(delta, stride):
+        x = np.clip(y + delta, 0, 255)
+        i = x >> 2
+        return i * stride, i + ((x & 3) << 6)
+
+    def blend(a, b, f):
+        return a + ((b - a) * f + 127) // 255
+
+    # NumPy's signed // rounds toward -infinity, also at negative half ties.
+    iz, fz = axis((116130 * cb + 32768) // 65536, 65 * 65)
+    for cr in range(-128, 128):
+        ix, fx = axis(_nearest16(91881 * cr), 1)
+        iy, fy = axis((-22554 * cb - 46802 * cr + 32768) // 65536, 65)
+        # Reuse the same linear indices for R/G/B. Neighbours up to +1
+        # on every axis fit in the 65**3 grid, including input 255.
+        base = (iz + iy + ix).astype(np.intp)
+        corners = (base, base + 65, base + 4225, base + 4290)
+        rgb = []
+        for channel in channels:
+            p, q, r, s = (blend(channel[k], channel[k + 1], fx) for k in corners)
+            rgb.append((blend(blend(p, q, fy), blend(r, s, fy), fz) + 128) // 257)
+        rr, gg, bb = rgb
+        oy = (77 * rr + 150 * gg + 29 * bb) >> 8
+        ocb = (128 + ((-43 * rr - 85 * gg + 128 * bb) >> 8)) & 255
+        ocr = (128 + ((128 * rr - 107 * gg - 20 * bb) >> 8)) & 255
+        yield (oy | (ocb << 8) | (ocr << 16)).astype('<u4')
+
+
+def generate_yf4_payload(grid65_u16):
+    """Generate the 64 MiB Y-fastest uint32 payload matching Z6 independent_point() bit-for-bit."""
+    import numpy as np
     out = np.empty((256, 256, 256), dtype='<u4')
-    cb_vals = np.arange(256, dtype=np.int32) - 128
-
-    def nearest_vec(v):
-        return np.where(v >= 0, (v + 32768) // 65536, -((-v + 32767) // 65536))
-
-    def floor256_vec(v):
-        return np.where(v >= 0, v // 256, -((-v + 255) // 256))
-
-    def blend_vec(a, b, f):
-        return (a * (255 - f) + b * f + 127) // 255
-
-    db_row = nearest_vec(116130 * cb_vals)[:, None]  # (256, 1)
-
-    for cr_u8 in range(256):
-        v = cr_u8 - 128
-        dr = _nearest16(91881 * v)
-        dg_row = nearest_vec(-22554 * cb_vals - 46802 * v)[:, None]  # (256, 1)
-
-        r = np.clip(y_vec + dr, 0, 255)            # (1, 256) -> broadcast to (256, 256)
-        g = np.clip(y_vec + dg_row, 0, 255)        # (256, 256)
-        b = np.clip(y_vec + db_row, 0, 255)        # (256, 256)
-
-        ix, fx = idx_lut[r], frac_lut[r]
-        iy, fy = idx_lut[g], frac_lut[g]
-        iz, fz = idx_lut[b], frac_lut[b]
-
-        # Broadcast ix/fx to (256, 256) for fancy indexing
-        ix_b = np.broadcast_to(ix, (256, 256))
-        fx_b = np.broadcast_to(fx, (256, 256))
-
-        rgb_out = []
-        for ch in range(3):
-            g_ch = grid65_u16[..., ch].astype(np.int64)
-            p00 = blend_vec(g_ch[iz, iy, ix_b],     g_ch[iz, iy, ix_b + 1],     fx_b)
-            p10 = blend_vec(g_ch[iz, iy + 1, ix_b], g_ch[iz, iy + 1, ix_b + 1], fx_b)
-            p01 = blend_vec(g_ch[iz + 1, iy, ix_b], g_ch[iz + 1, iy, ix_b + 1], fx_b)
-            p11 = blend_vec(g_ch[iz + 1, iy + 1, ix_b], g_ch[iz + 1, iy + 1, ix_b + 1], fx_b)
-            p0 = blend_vec(p00, p10, fy)
-            p1 = blend_vec(p01, p11, fy)
-            val = (blend_vec(p0, p1, fz) + 128) // 257
-            rgb_out.append(val.astype(np.int32))
-
-        rr, gg, bb = rgb_out
-        oy = (77 * rr + 150 * gg + 29 * bb) // 256
-        ocb = (128 + floor256_vec(-43 * rr - 85 * gg + 128 * bb)) & 0xFF
-        ocr = (128 + floor256_vec(128 * rr - 107 * gg - 20 * bb)) & 0xFF
-        out[cr_u8] = (oy.astype(np.uint32) | (ocb.astype(np.uint32) << 8) | (ocr.astype(np.uint32) << 16))
-
+    for cr, plane in enumerate(_yf4_planes(grid65_u16)):
+        out[cr] = plane
     return out.tobytes()
 
 
