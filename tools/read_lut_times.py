@@ -55,7 +55,7 @@ def menu_base(dev):
     return base
 
 
-def history(dev, offset):
+def history(dev, offset, *, with_runs=False):
     """(photos so far, entries oldest first, ST_PEER) from the LUT state."""
     state = read(dev, menu_base(dev) + offset, STATE_BYTES)
     count = struct.unpack_from('<I', state, pl.ST_COUNT)[0]
@@ -63,14 +63,44 @@ def history(dev, offset):
                for k in range(pl.HIST_ENTRIES)]
     # Unused entries are zero; a count outside the last 8 photos is stale or garbage.
     entries = sorted(e for e in entries if 0 < e[0] <= count and count - e[0] < pl.HIST_ENTRIES)
-    return count, entries, struct.unpack_from('<I', state, pl.ST_PEER)[0]
+    result = count, entries, struct.unpack_from('<I', state, pl.ST_PEER)[0]
+    if with_runs:
+        return result + (run_lines(state, entries),)
+    return result
+
+
+def run_lines(state, entries):
+    # Firmware before V7 has no version tag. Do not infer residency from
+    # rounded load duration. Match each entry by its physical ring slot.
+    tag = struct.unpack_from('<I', state, pl.ST_RUN_TAG)[0]
+    if tag & ~255 != pl.RUN_MAGIC:
+        return []
+    profile = tag & 255
+    if profile >= len(pl.PROFILES):
+        raise ValueError('Unknown LUT profile, use the matching tools')
+    paths = ('none', 'vector', 'scalar', 'mixed')
+    out = []
+    for entry in entries:
+        number = entry[0]
+        i = (number - 1) % pl.HIST_ENTRIES
+        if struct.unpack_from('<I', state, pl.ST_HIST + i * pl.HIST_ENTRY_BYTES)[0] != number:
+            raise ValueError('Mismatched LUT timing history')
+        v = state[pl.ST_RUN + i]
+        if not v & 128:
+            raise ValueError('Incomplete LUT run marker')
+        out.append(f'LUT run #{number} profile={pl.PROFILES[profile]} '
+                   f'cache={"warm" if v & 64 else "cold"} '
+                   f'caller={paths[v & 3]} worker={paths[(v >> 2) & 3]} '
+                   f'timeout={(v >> 5) & 1} core1={(v >> 4) & 1}')
+    return out
 
 
 def line(entry):
     n, size, mode, total, load, pre, kernel, post = entry
     strength, shift, slot, peer = mode & 0xFF, (mode >> 8) & 0xFF, (mode >> 16) & 0xFF, mode >> 24
+    layout = 'NU20' if shift == pl.NU20 else f'table/{1 << (2 * shift)}'
     return (f"#{n:<3} LUT {slot:<2} {size & 0xFFFF}x{size >> 16} {(4 - strength) * 25:>3}% "
-            f"table/{1 << (2 * shift)}: total {total:>5} ms = load {load} + pre-cache {pre} "
+            f"{layout}: total {total:>5} ms = load {load} + pre-cache {pre} "
             f"+ kernel {kernel} + post-cache {post}; worker {peer} strips")
 
 
@@ -128,6 +158,11 @@ def diag_lines(dev, offset):
                        + f', copy out {t[5]} ms')
     sctlr, actlr, pmcr = w(pipe.A_SCTLR), w(pipe.A_ACTLR), w(pipe.A_PMCR)
     cyc, ms = w(pipe.A_CYC_MAIN), w(pipe.A_MS_MAIN)
+    stamp = w(pipe.A_MAIN_INFO)
+    if stamp >> 26 == 0x28:
+        mode = ('direct', 'strip buffer', 'WBWA alias', 'native WBWA')[(stamp >> 24) & 3]
+        out.append(f'  last large image ({mode}), runner {stamp & 0xffffff} ms including setup and teardown, '
+                   f'par_for {ms} ms')
     div = 64 if pmcr & 8 else 1
     out.append(f'  caller core: SCTLR {sctlr:#010x} (MMU {sctlr & 1}, D-cache {sctlr >> 2 & 1}, branch prediction '
                f'{sctlr >> 11 & 1}, I-cache {sctlr >> 12 & 1}), ACTLR {actlr:#010x} (SMP {actlr >> 6 & 1}), '
@@ -162,11 +197,13 @@ def main():
     print(f'state_offset {offset} ({offset:#x})')
     import ptp_wpd
     dev = ptp_wpd.Camera()
-    count, entries, peer_word = history(dev, offset)
+    count, entries, peer_word, runs = history(dev, offset, with_runs=True)
     if not entries:
         print('No photo through the LUT yet')
     for entry in entries:
         print(line(entry))
+    for marker in runs:
+        print(marker)
     if peer_word >> 31:
         print(f'Last photo: the worker task timed out ({peer_word & 0xFFFF} strips done)')
     if (peer_word >> 30) & 1:
