@@ -16,12 +16,14 @@ in queue order, and writes it back once. Stages get fn(arg, strip, who) with
 strip = {+0 y, +4 c, +8 y pitch, +12 c pitch, +16 first row y0, +20 rows, +24 width, +28 fmt}
 (fmt 1 = 4:2:2 chroma rows = luma rows, 2 = 4:2:0 chroma rows = half, from c row y0 / 2).
 Without the buffers (the pool refused) the strip points at the plane itself: same bytes,
-just no saving. On a cacheable plane each row is cleaned + invalidated before it is read and
-cleaned after it is written, so stages do no cache maintenance of their own.
+just no saving. A_BUFFERED records 0 direct, 1 scratch buffers, 2 WBWA alias with runner
+cache maintenance, or 3 native WBWA with maintenance by the enclosing LUT hook. Modes
+2 and 3 process rows in place. Modes 0 and 1 maintain cacheable planes per row.
 
 Rules for stages: queue (never process in place) whenever pipe_stage exists, so that queue
 order is chain order; touch only columns below the width (bytes past it are copied back as
-read); flags bit 0 = needs the chroma plane, bit 1 = the plane is cacheable. Outside a chain
+read); flags bit 0 = needs the chroma plane, bit 1 = the plane is cacheable, bit 2 = both planes are
+WBWA and the enclosing stage maintains them before and after the fused pass. Outside a chain
 (a gate without chain_run) pipe_stage runs its stage alone at once.
 
 State (photo LUT menu state + PIPE_OFFSET): +0 active, +4 next hook, +8 stages, +12 ran,
@@ -53,6 +55,8 @@ MAIN_ROWS = 2048
 # Diagnostics of the calling core: SCTLR, ACTLR, PMCR (as found), PMCCNTR and ms clock at the start of
 # the last pass, then the cycles and ms of the last main pass (PMCCNTR switched on here).
 A_SCTLR, A_ACTLR, A_PMCR, A_CYC0, A_MS0, A_CYC_MAIN, A_MS_MAIN = range(272, 300, 4)
+A_MAIN_INFO = 300  # high byte 0xa0 | mode, low 24 bits elapsed runner ms including setup/teardown
+CACHED_READY = 4   # stage flag: both WBWA planes have outer cache maintenance around the fused pass
 MS_CLOCK = 0xC18EB098
 CHAIN_STACK = 32768               # the chain runs on this much image-pool memory, not the capture task's stack
 MAX_STAGES = 4
@@ -130,7 +134,7 @@ def _strip_asm():
         'ldrh r2,[r8,#4];ldr r0,[r8,#24];mla r0,r1,r2,r0;str r0,[sp,#68];'
         f'bl pipe_mark;movs r4,#0;movs r5,#0;ldr r0,[r7,#{A_FLAGS}];tst r0,#2;beq st_nm;'
         f'{c("r4", CACHE_CLEAN_INVALIDATE | 1)}{c("r5", CACHE_CLEAN | 1)}st_nm:str r4,[sp,#76];str r5,[sp,#80];'
-        f'ldr r0,[r7,#{A_BUFFERED}];cmp r0,#2;beq st_alias;cmp r0,#0;beq st_direct;'
+        f'ldr r0,[r7,#{A_BUFFERED}];cmp r0,#2;bhs st_alias;cmp r0,#0;beq st_direct;'
         # Buffered: this core's buffer, luma rows then chroma rows (copy effective width only).
         f'cmp r10,#0;ite eq;ldreq r4,[r7,#{A_BUF0}];ldrne r4,[r7,#{A_BUF1}];str r4,[sp,#{S_Y}];'
         f'ldr r0,[r7,#{A_YLEN}];str r0,[sp,#{S_YS}];ldr r0,[r7,#{A_COFF}];add r0,r0,r4;str r0,[sp,#{S_C}];'
@@ -139,8 +143,8 @@ def _strip_asm():
         f'ldr r0,[r7,#{A_FLAGS}];tst r0,#1;beq st_run;'
         + _xfer(cpl, cs, '[sp,#68]', 'h[4]', w, '[sp,#72]', '[sp,#76]', '#0') +
         'b st_run;'
-        # Cached alias (zero-copy): strip points at the stock WBWA VA alias; pipe_runner does
-        # whole-cache clean+invalidate once before and once after par_for (0 per-strip overhead).
+        # Modes 2/3 share the same strip layout. The runner maintains the alias (2).
+        # For native cacheable planes (3), the enclosing stage already maintains both planes.
         f'st_alias:ldr r0,[r7,#{A_BUF0}];ldrh r2,[r8,#2];ldr r1,[sp,#{S_Y0}];mla r0,r1,r2,r0;'
         f'str r0,[sp,#{S_Y}];str r2,[sp,#{S_YS}];'
         f'ldr r0,[r7,#{A_FLAGS}];tst r0,#1;beq st_run;'
@@ -159,7 +163,7 @@ def _strip_asm():
         f'st_lp:ldr r0,[r7,#{A_NST}];cmp r6,r0;bhs st_back;add r1,r7,#{A_STAGES};add r1,r1,r6,lsl #3;'
         'ldr r3,[r1];ldr r0,[r1,#4];mov r1,sp;mov r2,r10;blx r3;lsls r0,r6,#2;adds r0,#4;bl pipe_tick;adds r6,#1;b st_lp;'
         # Write back (buffered), skip per-strip flush for alias (flushed once after par_for), or clean direct.
-        f'st_back:ldr r0,[r7,#{A_BUFFERED}];cmp r0,#2;beq st_out;cmp r0,#0;beq st_dback;'
+        f'st_back:ldr r0,[r7,#{A_BUFFERED}];cmp r0,#2;bhs st_out;cmp r0,#0;beq st_dback;'
         + _xfer('[sp,#64]', 'h[2]', y, ys, w, 'r9', '#0', '[sp,#80]') +
         f'ldr r0,[r7,#{A_FLAGS}];tst r0,#1;beq st_out;'
         + _xfer('[sp,#68]', 'h[4]', cpl, cs, w, '[sp,#72]', '#0', '[sp,#80]') +
@@ -236,22 +240,27 @@ def pipe_asm(get, state_offset, table, par_for, buffered=BUFFERED, chain_stack=N
         # Outside a chain: this stage alone, now.
         f'ps_alone:bl pipe_runner;movs r0,#0;str r0,[r7,#{A_NST}];ldr r0,[r7,#{A_RESULT}];pop {{r4-r8,pc}};'
         # No state block at all: the whole plane as one strip.
-        f'ps_bare:sub sp,#32;ldr r0,[r6,#20];str r0,[sp,#{S_Y}];ldr r0,[r6,#24];str r0,[sp,#{S_C}];'
+        f'ps_bare:sub sp,#88;movs r0,#0;str r0,[sp,#{S_CACHED}];ldr r0,[r6,#20];str r0,[sp,#{S_Y}];ldr r0,[r6,#24];str r0,[sp,#{S_C}];'
         f'ldrh r0,[r6,#2];str r0,[sp,#{S_YS}];ldrh r0,[r6,#4];str r0,[sp,#{S_CS}];movs r0,#0;str r0,[sp,#{S_Y0}];'
         f'ldrh r0,[r6,#12];str r0,[sp,#{S_ROWS}];ldrh r0,[r6,#10];str r0,[sp,#{S_W}];ldrb r0,[r6];str r0,[sp,#{S_FMT}];'
-        'mov r0,r5;mov r1,sp;movs r2,#0;blx r4;add sp,#32;movs r0,#0;pop {r4-r8,pc};'
+        'mov r0,r5;mov r1,sp;movs r2,#0;blx r4;add sp,#88;movs r0,#0;pop {r4-r8,pc};'
 
         # pipe_runner(args, ctx, site): the fused pass over the queued stages (a chain 'hook').
-        'pipe_runner:push {r4-r8,lr};bl pipe_state;movs r7,r0;beq pr_out;mov r0,sp;ldr r1,[r7,#108];cmp r0,r1;it lo;strlo r0,[r7,#108];'
+        'pipe_runner:push {r4-r8,lr};bl pipe_state;movs r7,r0;beq pr_return;sub sp,#8;'
+        f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp];mov r0,sp;ldr r1,[r7,#108];cmp r0,r1;it lo;strlo r0,[r7,#108];'
         f'movs r0,#0;str r0,[r7,#{A_BUFFERED}];str r0,[r7,#{A_RESULT}];ldr r8,[r7,#{A_DESC}];'
         f'add r1,r7,#{A_TIMES};movs r2,#16;pr_zt:str r0,[r1],#4;subs r2,#1;bne pr_zt;'
         # Buffer row pitch: width rounded up to words (pipe_rows copies only the effective width).
         'ldrh r0,[r8,#10];adds r0,#3;bic r0,r0,#3;'
         f'str r0,[r7,#{A_YLEN}];str r0,[r7,#{A_CLEN}];'
-        # Zero-copy cached-alias fast path: if the non-cacheable plane sits inside a stock WBWA VA
-        # alias window (verified via ATS1CPR) and strip boundaries are 64-byte aligned, work directly
-        # on the alias with per-strip cache maintenance (A_BUFFERED = 2, no pool alloc or copy).
-        f'ldr r0,[r7,#{A_FLAGS}];tst r0,#2;bne pr_try_buf;'
+        # The LUT hook already brackets the whole pass with cache maintenance. Avoid the
+        # second maintenance pass and strip copies on verified WBWA, line-aligned planes.
+        f'ldr r0,[r7,#{A_FLAGS}];tst r0,#{CACHED_READY};beq pr_try_alias;'
+        'ldr r4,[r8,#20];ldr r5,[r8,#24];orr r1,r4,r5;ldrh r2,[r8,#2];orr r1,r1,r2;'
+        'ldrh r2,[r8,#4];orr r1,r1,r2;tst r1,#63;bne pr_try_buf;'
+        f'str r4,[r7,#{A_BUF0}];str r5,[r7,#{A_BUF1}];movs r0,#3;str r0,[r7,#{A_BUFFERED}];b pr_go;'
+        # Verify the writable alias of the complete non-cacheable span before using it.
+        'pr_try_alias:tst r0,#2;bne pr_try_buf;'
         f'ldrh r1,[r8,#2];movs r2,#{PIPE_ROWS};mul r2,r1,r2;tst r2,#63;bne pr_try_buf;'
         'ldrh r2,[r8,#12];mul r1,r1,r2;ldr r0,[r8,#20];bl pipe_alias;cmp r0,#0;beq pr_try_buf;mov r4,r0;'
         f'movs r5,#0;ldr r0,[r7,#{A_FLAGS}];tst r0,#1;beq pr_alias_ok;'
@@ -286,7 +295,12 @@ def pipe_asm(get, state_offset, table, par_for, buffered=BUFFERED, chain_stack=N
         f'ldr r0,[r7,#{A_BUF0}];{c("r1", 0x50000)}{n(CACHE_CLEAN_INVALIDATE)}b pr_out;'
         f'pr_free_chk:cmp r0,#1;bne pr_out;'
         f'ldr r0,[r7,#{A_WRAP}];ldr r1,[r7,#{A_IDX}];{n(POOL_FREE)}'
-        'pr_out:pop {r4-r8,pc};'
+        # Capture the complete pass separately from par_for. Small previews overwrite
+        # A_BUFFERED and A_MS0, so keep the last large-image mode with its elapsed time.
+        f'pr_out:ldrh r0,[r8,#12];cmp r0,#{MAIN_ROWS};blo pr_no_stamp;'
+        f'{c("r0", MS_CLOCK)}ldr r0,[r0];ldr r1,[sp];subs r0,r0,r1;ubfx r0,r0,#0,#24;'
+        f'ldr r1,[r7,#{A_BUFFERED}];adds r1,#0xa0;orr r0,r0,r1,lsl #24;str r0,[r7,#{A_MAIN_INFO}];'
+        'pr_no_stamp:add sp,#8;pr_return:pop {r4-r8,pc};'
         # pipe_alias(r0=va, r1=bytes) -> stock or on-demand WBWA cached alias VA, or 0.
         'pipe_alias:push {r4-r7,lr};cmp r1,#0;beq pal_no;tst r0,#63;bne pal_no;'
         'add r4,r0,r1;cmp r4,r0;bls pal_no;'
@@ -300,26 +314,26 @@ def pipe_asm(get, state_offset, table, par_for, buffered=BUFFERED, chain_stack=N
         'lsrs r1,r0,#20;sub r2,r4,#1;lsrs r2,r2,#20;lsrs r3,r5,#20;push {r0,r1,r2,r3};movs r7,#0;'
         'pal_mlp:cmp r1,r2;bhi pal_mdone;ldr r12,[r6,r1,lsl #2];sub r0,r12,r1,lsl #20;'
         f'{c("lr", 0x14422)}cmp r0,lr;bne pal_mfail;sub r0,r1,r3;ldr lr,[r6,r0,lsl #2];'
-        'orr r12,r12,#4;tst lr,#3;bne pal_mchk;str r12,[r6,r0,lsl #2];movs r7,#1;b pal_mnxt;'
+        'orr r12,r12,#4;tst lr,#3;bne pal_mchk;movs r7,#1;b pal_mnxt;'
         'pal_mchk:cmp lr,r12;bne pal_mfail;pal_mnxt:adds r1,#1;b pal_mlp;'
         'pal_mdone:pop {r0,r1,r2,r3};cmp r7,#0;beq pal_chk;push {r0,r4,r5};'
+        # Validate every section in this plane before committing any descriptor.
+        'mov r7,r1;pal_install:sub r0,r7,r3;ldr lr,[r6,r0,lsl #2];tst lr,#3;bne pal_skip;'
+        'ldr r12,[r6,r7,lsl #2];orr r12,r12,#4;str r12,[r6,r0,lsl #2];'
+        'pal_skip:adds r7,#1;cmp r7,r2;bls pal_install;'
         f'sub r0,r1,r3;add r0,r6,r0,lsl #2;sub r1,r2,r1;adds r1,#1;lsls r1,r1,#2;{n(CACHE_CLEAN)}'
         'dsb sy;movs r0,#0;mcr p15,#0,r0,c8,c3,#0;dsb sy;isb sy;pop {r0,r4,r5};'
-        'pal_chk:sub r6,r0,r5;sub r7,r4,#1;'
-        'mrs r3,cpsr;cpsid i;'
-        'mcr p15,#0,r0,c7,c8,#0;isb sy;mrc p15,#0,r1,c7,c4,#0;'
-        'mcr p15,#0,r6,c7,c8,#0;isb sy;mrc p15,#0,r2,c7,c4,#0;'
-        'tst r3,#0x80;bne pal_i1;cpsie i;pal_i1:'
-        'tst r1,#1;bne pal_no;tst r2,#1;bne pal_no;'
-        'ubfx r3,r2,#4,#3;cmp r3,#5;blo pal_no;'
-        'bic r1,r1,#0xff0;bic r1,r1,#0x00f;bic r2,r2,#0xff0;bic r2,r2,#0x00f;cmp r1,r2;bne pal_no;'
-        'sub r0,r7,r5;mrs r3,cpsr;cpsid i;'
+        # Check every 4 KiB page, including interior holes. PAR supersections
+        # carry PA[31:24] only, so restore the page index from the corresponding VA.
+        'pal_chk:sub r6,r0,r5;bic r7,r0,#0xff0;bic r7,r7,#15;'
+        'pal_page:sub r0,r7,r5;mrs r3,cpsr;cpsid i;'
         'mcr p15,#0,r7,c7,c8,#0;isb sy;mrc p15,#0,r1,c7,c4,#0;'
-        'mcr p15,#0,r0,c7,c8,#0;isb sy;mrc p15,#0,r2,c7,c4,#0;'
-        'tst r3,#0x80;bne pal_i2;cpsie i;pal_i2:'
-        'tst r1,#1;bne pal_no;tst r2,#1;bne pal_no;'
-        'ubfx r3,r2,#4,#3;cmp r3,#5;blo pal_no;'
-        'bic r1,r1,#0xff0;bic r1,r1,#0x00f;bic r2,r2,#0xff0;bic r2,r2,#0x00f;cmp r1,r2;bne pal_no;'
+        'mcr p15,#0,r0,c7,c8,#1;isb sy;mrc p15,#0,r2,c7,c4,#0;'
+        'tst r3,#0x80;bne pal_i1;cpsie i;pal_i1:'
+        'orr r3,r1,r2;tst r3,#1;bne pal_no;ubfx r3,r2,#4,#3;cmp r3,#5;bne pal_no;'
+        'tst r1,#2;beq pal_src;ubfx r3,r7,#12,#12;bfi r1,r3,#12,#12;pal_src:'
+        'tst r2,#2;beq pal_dst;ubfx r3,r0,#12,#12;bfi r2,r3,#12,#12;pal_dst:'
+        'eor r3,r1,r2;lsrs r3,r3,#12;bne pal_no;add.w r7,r7,#0x1000;cmp r7,r4;blo pal_page;'
         'mov r0,r6;pop {r4-r7,pc};pal_mfail:pop {r0,r1,r2,r3};pal_no:movs r0,#0;pop {r4-r7,pc};'
         + _pool_alloc() +
 

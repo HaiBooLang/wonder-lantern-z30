@@ -9,8 +9,8 @@ chunk is done. Chunks run in any order and concurrently: fn keeps per-`who` scra
 worker is a low-priority task (core 1's stock tasks preempt it, IRQs stay on), created on the
 first call with the stock event + dispatcher. Without a worker (not created, failed, still
 busy with the last job) or with a single chunk, fn(arg, 0, count, 0) runs once on the caller.
-Flags: bit 30 the caller ran on core 1, bit 31 the worker timed out (its chunk in progress
-outlived PAR_TIMEOUT_MS).
+Flags: bit 30 the caller ran on core 1, bit 31 the caller observed a wait of
+PAR_TIMEOUT_MS or more. A delayed caller wakeup also counts toward that wait.
 
 The job block lives in the photo LUT menu state (PAR_OFFSET, 64-aligned at run time), found
 through the menu getter, so it is writable RAM on flash and card builds alike. Layout: +0 fn,
@@ -74,11 +74,15 @@ def par_asm(get, state_offset, popup_cell=0):
         # Wait for the worker's chunk in progress, sleeping so that core's lower tasks run.
         # Park P_NEXT first so a late wakeup takes nothing; if the wait outlives PAR_TIMEOUT_MS,
         # record bit 31 and keep waiting until P_BUSY clears so callers never free buffers in use.
-        f'pf_fin:mvn r0,#0;str r0,[r7,#{P_NEXT}];dmb sy;{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp];movs r8,#0;'
-        f'pf_wait:{keep}dmb sy;ldr r0,[r7,#{P_BUSY}];cmp r0,#0;beq pf_done;'
+        # Fast exit when idle. On the slow path count the last sleep too,
+        # including a worker release between the deadline and our wakeup.
+        f'pf_fin:mvn r0,#0;str r0,[r7,#{P_NEXT}];dmb sy;movs r8,#0;'
+        f'ldr r0,[r7,#{P_BUSY}];cmp r0,#0;beq pf_done;'
+        f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp];'
+        f'pf_wait:movs r0,#1;{n(RTOS_SLEEP)}{keep}'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];ldr r1,[sp];subs r0,r0,r1;{c("r1", PAR_TIMEOUT_MS)}cmp r0,r1;'
-        f'blo pf_sleep;mov r8,#0x80000000;'
-        f'pf_sleep:movs r0,#1;{n(RTOS_SLEEP)}b pf_wait;'
+        f'it hs;movhs r8,#0x80000000;'
+        f'dmb sy;ldr r0,[r7,#{P_BUSY}];cmp r0,#0;bne pf_wait;'
         f'pf_done:dmb sy;ldr r0,[r7,#{P_DONE}];orr r0,r0,r8;'
         'mrc p15,#0,r1,c0,c0,#5;and r1,r1,#3;cmp r1,#1;it eq;orreq r0,r0,#0x40000000;b pf_out;'
         'pf_one:mov r0,r5;movs r1,#0;mov r2,r6;movs r3,#0;blx r4;movs r0,#0;'

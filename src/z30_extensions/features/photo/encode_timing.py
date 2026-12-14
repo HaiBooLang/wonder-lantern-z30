@@ -17,7 +17,7 @@ contains 'fused strips'), and exclusive() takes the nested time out. The gaps be
 (the encoder of the previous image, mostly). The date stamp draws inside the gate
 itself and is not timed.
 
-Block at TL_OFFSET: +0 current shot (0..SHOTS-1), +4 the last call's end (ms), then
+Block at TL_OFFSET: +0 current shot (modulo SHOTS, mask SHOTS set inside a hook), +4 the last call's end (ms), then
 SHOTS shots of +0 start ms, +4 entries, +8 ENTRIES x {info, duration ms} with
 info = site << 24 | effect << 16 | start offset in ms (16 bits). Site 0..4 is the
 index in date_stamp.CALL_SITES (main, NEF full-size, previews A..C), 7 another caller.
@@ -42,7 +42,7 @@ def thunk_asm(hook, effect, get, state_offset):
     """thunk(r0=args, r1=ctx, r2=site+5): time hook(r0, r1, r2) into the timeline."""
     sites = ''.join(f'{c("r1", site + 5)}cmp r6,r1;beq tl_site{i};' for i, site in enumerate(date_stamp.CALL_SITES))
     site_set = ''.join(f'tl_site{i}:movs r9,#{i};b tl_key;' for i in range(len(date_stamp.CALL_SITES)))
-    shot = lambda dst: f'ldr r0,[r7];movs r1,#{SHOT_BYTES};mla {dst},r0,r1,r7;adds {dst},#8;'
+    shot = lambda dst: f'ldr r0,[r7];and r0,r0,#{SHOTS-1};movs r1,#{SHOT_BYTES};mla {dst},r0,r1,r7;adds {dst},#8;'
     return (
         'push {r4-r9,lr};sub sp,#4;mov r4,r0;mov r5,r1;mov r6,r2;'
         f'{n(get)}cmp r0,#0;beq tl_plain;{c("r1", state_offset + TL_OFFSET)}add r7,r0,r1;'
@@ -50,6 +50,9 @@ def thunk_asm(hook, effect, get, state_offset):
         f'{sites}movs r9,#7;b tl_key;{site_set}'
         f'tl_key:lsls r9,r9,#24;orr r9,r9,#{effect << 16};'
         + shot('r3') +
+        # Only a top-level call can cross a shot boundary. When the first
+        # hook nests, the previous end clock can still belong to an older shot.
+        f'ldr r1,[r7];tst r1,#{SHOTS};bne tl_go;'
         'ldr r0,[r3,#4];cmp r0,#0;beq tl_init;'
         'ldr r1,[r3,#8];lsrs r1,r1,#16;lsrs r2,r9,#16;cmp r1,r2;beq tl_new;'
         f'ldr r1,[r7,#4];subs r1,r8,r1;{c("r2", GAP_MS)}cmp r1,r2;bls tl_go;'
@@ -60,9 +63,11 @@ def thunk_asm(hook, effect, get, state_offset):
         f'tl_go:movs r2,#0;ldr r1,[r3,#4];cmp r1,#{ENTRIES};bhs tl_call;'
         'add r2,r3,r1,lsl #3;adds r2,#8;adds r1,#1;str r1,[r3,#4];'
         'ldr r1,[r3];subs r1,r8,r1;uxth r1,r1;orr r1,r1,r9;str r1,[r2];movs r1,#0;str r1,[r2,#4];'
-        'tl_call:str r2,[sp];'
+        # The key has already been recorded. Reuse the saved r9 to restore
+        # the previous nesting bit without increasing stack or history size.
+        f'tl_call:str r2,[sp];ldr r9,[r7];orr r0,r9,#{SHOTS};str r0,[r7];'
         f'mov r0,r4;mov r1,r5;mov r2,r6;{n(hook)}'
-        f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[r7,#4];'
+        f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[r7,#4];str r9,[r7];'
         'ldr r2,[sp];cbz r2,tl_out;subs r0,r0,r8;str r0,[r2,#4];'
         'tl_out:add sp,#4;pop {r4-r9,pc};'
         f'tl_plain:mov r0,r4;mov r1,r5;mov r2,r6;{n(hook)}b tl_out;'
